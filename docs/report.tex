@@ -1,0 +1,474 @@
+% !TEX program = xelatex
+\documentclass[12pt,a4paper]{ctexart}
+
+% ===================== 宏包 =====================
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+\definecolor{rucblue}{RGB}{0,87,158}
+
+\setlength{\parskip}{2pt}
+
+% 简单的流程框图样式
+\tikzset{
+  flowbox/.style={draw, rounded corners=2pt, align=center,
+                  minimum height=1.05cm, inner sep=4pt, font=\small},
+  flowarrow/.style={-{Stealth[length=2.5mm]}, thick}
+}
+
+\title{\textbf{基于人大校园网站的多策略搜索引擎设计与实现}\\[4pt]
+       \large 附：基于 Agent 式检索增强生成（RAG）的智能问答系统}
+\author{匿名}\date{2026 年 8 月}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{项目概述}
+\label{sec:overview}
+
+\subsection{任务目标}
+
+课程要求在限定的校内学院网站范围内实现一个搜索引擎：对给定的单个查询语句，返回按相关性排序的前 20 个 URL，以 \textbf{MRR@20}（正确网页在 top-20 结果中首次出现位置的倒数，平均）为评测指标；另有选做部分要求以“大模型为主体、自主调用检索工具”的方式实现 RAG 问答，对事实类查询（计数、实体、日期）返回一个字符串答案。
+
+\subsection{技术栈}
+
+\begin{itemize}
+  \item Python 3 + \texttt{requests} / \texttt{BeautifulSoup}：并发爬虫与页面解析；
+  \item \texttt{jieba} 中文分词（默认模式 + 搜索引擎模式）与词性标注；
+  \item \texttt{concurrent.futures} 线程池并发抓取与多进程分词；
+  \item \texttt{pickle} 断点存盘：\texttt{text\_ruc.pkl}（原始语料）、\texttt{weight\_matrix\_ruc.pkl}（索引与权重矩阵，各迭代版本均已留存用于消融对比）；
+  \item DeepSeek-v4-flash（OpenAI 兼容接口）实现 Agent 式 RAG。
+\end{itemize}
+
+\subsection{亮点速览}
+
+通过“页面三部分结构化提取 + 查询词覆盖率惩罚 + 日期格式兼容”三项核心机制，配合验证集驱动的五轮迭代，在课程验证集 20 题上 \textbf{MRR 从基线 0.6333 提升至 1.0000}（20 题全部第一）；随后经评测服务器 debug 模式实测修订，推出最终提交版 v6（移除列表页降权与链接文字降权）——验证集仍为 1.0000、服务器 助教 答案集实测 \textbf{MRR 0.86}。
+
+% ============================================================
+\section{系统总体架构}
+\label{sec:arch}
+
+系统整体分为“离线构建”与“在线检索”两条流水线，数据流如图 \ref{fig:arch} 所示。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=0.5cm, font=\scriptsize]
+  \node[flowbox, text width=2.6cm] (sites) {15 个校内学院\\网站};
+  \node[flowbox, right=0.7cm of sites, text width=3.2cm] (crawler) {并发爬虫\\8 线程 BFS\\超时重试 / 断点存盘};
+  \node[flowbox, right=0.7cm of crawler, text width=3.4cm] (raw) {\texttt{text\_ruc.pkl}\\$\{$title, body,\\ anchor$\}$};
+  \node[flowbox, right=0.7cm of raw, text width=2.4cm] (filter) {404 页面过滤};
+  \node[flowbox, below=1.0cm of filter, text width=2.7cm] (index) {词倒排索引\\+ 字符 bigram 索引};
+  \node[flowbox, left=0.4cm of index, text width=2.7cm] (matrix) {TF-IDF 权重矩阵\\字段加权 + 归一化};
+  \node[flowbox, left=0.4cm of matrix, text width=3.6cm] (pkl) {\texttt{weight\_matrix\_ruc.pkl}\\14{,}874 文档};
+  \node[flowbox, left=0.4cm of pkl, text width=2.2cm] (eval) {\texttt{evaluate}\\ \texttt{(query)}\\多通道打分};
+  \node[flowbox, left=0.4cm of eval, text width=2.0cm] (top) {top-20 URL};
+
+  \draw[flowarrow] (sites) -- (crawler);
+  \draw[flowarrow] (crawler) -- (raw);
+  \draw[flowarrow] (raw) -- (filter);
+  \draw[flowarrow] (filter) -- (index);
+  \draw[flowarrow] (index) -- (matrix);
+  \draw[flowarrow] (matrix) -- (pkl);
+  \draw[flowarrow] (pkl) -- (eval);
+  \draw[flowarrow] (eval) -- (top);
+\end{tikzpicture}
+\caption{系统数据流图}
+\label{fig:arch}
+\end{figure}
+
+\noindent 离线阶段完成“抓取 → 清洗 → 建索引”的全部工作，得到轻量、可热加载的索引文件；在线阶段仅需加载一次索引（约 2.5 秒），此后单次查询约 0.3 秒，满足评测对响应速度的要求。检索与 RAG 两套在线入口共用同一份索引。
+
+% ============================================================
+\section{爬虫设计与语料构建}
+\label{sec:crawler}
+
+\subsection{并发 BFS 抓取}
+
+以 15 个学院网站的首页为种子进行 BFS 抓取，使用 8 线程线程池并发下载；对超时与连接失败采用指数退避重试，并按轮次断点存盘（\texttt{all\_urls.json}），抓取中断后可续抓。第二阶段对全部已发现 URL 做“回填”，提取每个页面的结构化内容，共抓取 \textbf{16{,}059} 个 URL。
+
+\subsection{三大工程细节}
+
+\begin{enumerate}
+  \item \textbf{JS 跳转壳识别}：部分站点（如 \texttt{clr} 站点）首页是一个仅含 JavaScript 跳转的“壳页面”，正文页实际挂在跳转目标之下。仅按静态链接抓取时该站点只发现 1 个页面；识别跳转壳并解析其目标后，站点扩展到 \textbf{427} 页。
+  \item \textbf{404 页面过滤}：CMS 系统的错误页常以 \texttt{200} 状态返回，内容却是“页面不存在”。这类页面必须过滤，否则会污染索引。过滤后有效文档为 \textbf{14{,}874} 篇（占 92.6\%）。
+  \item \textbf{页面三部分提取}（v4/v5 的核心创新）：用 BeautifulSoup 将每个页面拆成三份内容——
+  \begin{itemize}
+    \item \texttt{title}：真正的 \texttt{<title>} 标签文本（而非 \texttt{<h1>} 等正文标题）；
+    \item \texttt{body}：正文文本，\textbf{剔除全部链接文字}；
+    \item \texttt{anchor}：页面中所有 \texttt{<a>} 标签的链接文字，单独存放。
+  \end{itemize}
+\end{enumerate}
+
+\noindent 第三点的重要性将在第 \ref{sec:search}、\ref{sec:eval} 节反复体现：站内导航栏、列表页标题、“上一篇 / 下一篇”等链接文字在词面上与查询高度相关，但在语义上是“通往其他页面的入口”，若与正文等权计分，会系统性压制真正的答案页。
+
+\subsection{语料规模}
+
+\begin{table}[htbp]
+\centering
+\caption{语料与索引规模}
+\label{tab:scale}
+\begin{tabular}{lrrr}
+\toprule
+指标 & 数量 & 指标 & 数量 \\
+\midrule
+站点数 & 15 & 抓取 URL & 16{,}059 \\
+有效文档 & 14{,}874 & 词表大小（词级） & 186{,}213 \\
+词级倒排条目 & 约 710 万 & bigram 词表 & 611{,}797 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{索引构建}
+\label{sec:index}
+
+\subsection{分词}
+
+使用 \texttt{jieba} 默认模式对 title / body / anchor 分别分词，过滤单字碎片；检索侧同时采用“默认模式 + 搜索引擎模式”的全模式分词以扩大召回（见第 \ref{sec:search} 节）。词级索引提供的是\textbf{语义粒度}的匹配（词是意义单元），但它对“写法”敏感——分词不一致、日期写法差异、查询碎片都会导致词表对不上，这是检索的第一类失败来源，也是第 \ref{sec:bigram} 节字符 bigram 索引的动机。
+
+\subsection{字符 bigram 索引：以字面粘连提升准确率}
+\label{sec:bigram}
+
+\textbf{动机}。词级匹配有三类典型的“对不上”场景：
+
+\begin{enumerate}
+  \item \textbf{日期写法差异}：查询“2014年1月8日团体赛”与页面“2014 年 1 月 8 日团体赛”“2014-01-08 团体赛”分词结果各不相同，词级索引无法对齐；
+  \item \textbf{分词不一致}：同一短语在不同文本中可能被切成不同词（如“机器学习”在查询中是一个词、在页面中被切成“机器/学习”），词级索引两边对不上；
+  \item \textbf{查询碎片}：切出的片段（如人名、专名的半截）不在索引词表中，直接失配。
+\end{enumerate}
+
+\noindent 这三类失配指向同一个事实：\textbf{只有当查询与文档在字面上真正贴合时，才能确信该页面与查询直接相关}——而词级索引恰恰对“字面”最敏感。字符 bigram 索引正是抓住“字面贴合”这一高置信度信号的专门通道。
+
+\textbf{机制}。字符 bigram 索引与分词完全无关：对文本只保留中文与数字字符，相邻两字符构成一个二元组（\texttt{2014年1月8日} $\rightarrow$ \texttt{20, 01, 14, 4年, 年1, 1月, 月8, 8日}），对 title + body 建立独立的倒排索引（bigram 词表 611{,}797）。因为 bigram 只依赖“相邻字符的粘连关系”，它天然免疫空格、分隔符与分词方式：查询与页面的写法可以完全不同，只要汉字/数字序列相同，bigram 就完全一致（表 \ref{tab:bigram}）。
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{bigram 对齐示例：写法差异不改变字符序列}
+\label{tab:bigram}
+\begin{tabular}{>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}p{5.3cm}>{\raggedright\arraybackslash}p{4.3cm}}
+\toprule
+文本 & 字符序列（仅中文与数字） & 与查询的 bigram 重叠 \\
+\midrule
+查询：\texttt{2014年1月8日团体赛} & 2014年1月8日团体赛 & — \\
+页面：\texttt{2014 年 1 月 8 日团体赛} & 2014年1月8日团体赛 & 完全一致 \\
+页面：\texttt{2014-01-08 团体赛} & 20140108团体赛 & 年份/月日/“团体赛”重叠 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 示例中，第一种页面写法在词级通道完全失配，但 bigram 通道给出与查询完全一致的序列；第三种写法配合第 \ref{sec:index} 节的“月日整词”（\texttt{0108}）通道也能完整对齐。\textbf{bigram 与词级索引的分工}：词级管“词义”（语义相关），bigram 管“字面粘连”（字符级重合）。查询与文档共享的 bigram 越多，两者的文本贴合度越高——这是一个高置信度的相关性证据：字面都贴上了，页面几乎必然与查询直接相关。因此在多通道打分（第 \ref{sec:search} 节）中，bigram 通道的作用不是“找不到词时的退路”，而是\textbf{专门用来提高排序准确率}：把字面贴合的答案页稳定顶到前排，压制“词义沾边但字面不符”的噪声页。v2 引入 bigram 通道后验证集 MRR 由 0.6333 提升至 0.6708，正是准确率提升的直接体现。
+
+\subsection{字段加权体系}
+
+每个词条在文档中的词频按来源字段加权累计，权重设计如表 \ref{tab:weight} 所示。
+
+\begin{table}[htbp]
+\centering
+\caption{词频字段加权体系（v6 最终版）}
+\label{tab:weight}
+\begin{tabular}{lcl}
+\toprule
+维度 & 权重 & 设计目的 \\
+\midrule
+正文 body & $\times 1$ & 基准分 \\
+标题 title & $\times 3$ & 标题命中优先 \\
+链接文字 anchor & $\times 1$ & 全权重（v6 起；v5 曾降至 $\times 0.2$，见第 \ref{sec:eval} 节） \\
+年份（4 位数字） & $\times 3$ & 日期类查询 \\
+月日整词（如 \texttt{0108}） & $\times 3$ & 兼容 \texttt{2014-01-08}、\texttt{2014/1/8}、“2014 年 1 月 8 日” \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 其中“年份”加权作用于所有字段：词为 4 位纯数字时整体系数 $\times 3$，标题中的年份词因此获得 $3\times3=9$ 倍权重（年份 × 标题双加权）。月日整词通过正则匹配“1--2 位数字 + \texttt{月}/\texttt{-}/\texttt{/} + 1--2 位数字 + 可选 \texttt{日}”的模式提取（形如 \texttt{1月8日} $\rightarrow$ \texttt{0108}），同时索引侧对 body + title 提取同样写入，使任意日期写法在索引中收敛到同一词条。
+
+\subsection{TF-IDF 权重与归一化}
+
+对词 $t$ 在文档 $d$ 中的加权词频 $tf_{t,d}$ 做亚线性变换，乘以逆文档频率，得到权重：
+
+\begin{equation}
+  w_{t,d} = \max\big(1 + \log_{10} tf_{t,d},\; 0\big) \cdot \log_{10}\frac{n}{df_t}
+  \label{eq:tfidf}
+\end{equation}
+
+其中 $n$ 为文档总数，$df_t$ 为词 $t$ 的文档频率。采用 $\max(1+\lg tf, 0)$ 而非 $1+\lg tf$ 是为了数值稳定性：加权词频可能为 0.2（链接文字权重小于 1），此时 $\lg tf<0$，直接相加会产生负权重，破坏“命中即加分”的语义；截断到 0 保证任何来源的命中都不会反向扣分。最后对每个文档的权重向量做 L2 归一化，使后续打分等价于余弦相似度：
+
+\begin{equation}
+  \hat{w}_{t,d} = \frac{w_{t,d}}{\sqrt{\sum_{s} w_{s,d}^{2}}}
+  \label{eq:norm}
+\end{equation}
+
+% ============================================================
+\section{检索算法：多通道打分}
+\label{sec:search}
+
+\subsection{多通道分数}
+
+给定查询 $q$，检索侧做全模式分词得到词集 $T$，提取月日整词集 $M$，构造字符 bigram 集 $B$。文档 $d$ 的初始得分为三个通道之和：
+
+\begin{equation}
+  S_0(d) = \underbrace{\sum_{t \in T} \hat{w}_{t,q}\,\hat{w}_{t,d}}_{\text{词分（年份 }\times 3\text{）}}
+         + \underbrace{3\sum_{m \in M} \hat{w}_{m,q}\,\hat{w}_{m,d}}_{\text{月日分}}
+         + \underbrace{\sum_{b \in B} \hat{w}_{b,q}\,\hat{w}_{b,d}}_{\text{bigram 分}}
+  \label{eq:score}
+\end{equation}
+
+\noindent 三个通道互补：词分与月日分提供语义 / 日期粒度的匹配，bigram 分提供字面粘连粒度的匹配——查询与文档共享的 bigram 越多，字面贴合度越高，这一高置信度信号把真正贴合的答案页顶到前排，专门用于提高排序准确率（第 \ref{sec:bigram} 节）。
+
+\subsection{查询词覆盖率惩罚}
+
+列表页、通知页等常与查询词部分重合（例如只命中“论坛”而漏掉“水业战略”），仅靠分数难以压制。v5 引入\textbf{覆盖率惩罚}：统计每个查询词（含年份）与月日整词在文档倒排表中的命中数，覆盖率 $cov(d)$ = 命中的查询词数 / 可命中的查询词数，最终分数乘以 $cov(d)^{1.0}$：
+
+\begin{equation}
+  S(d) = S_0(d) \cdot cov(d)^{1.0}
+  \label{eq:coverage}
+\end{equation}
+
+\noindent 该惩罚是乘性的且对所有查询词统一要求，等价于“查询词都出现在文档中才得高分”，对多词查询的列表页 / 通知页几乎是灭绝性的打击。
+
+\subsection{短语包含加分}
+
+将查询去标点后作为整体子串在正文 body 中匹配，命中则分数 $\times 3$。查询子串完整出现在正文中的页面极大概率就是答案页。注意该判断只针对 body——链接文字中的短语（如“下一篇：水业战略论坛”）不算数。
+
+v5 中曾额外引入\textbf{列表页降权}（URL 形如 \texttt{index*.htm} 或以 \texttt{/} 结尾的栏目页分数 $\times 0.3$）与\textbf{链接文字降权}（anchor $\times 0.2$）。这两个机制在课程验证集上均有提升，但服务器 debug 模式实测显示它们在助教答案集的标注原则下反而压制正确答案，v6 予以移除（见第 \ref{sec:eval} 节）。
+
+\subsection{结果规范化}
+
+返回前对 URL 做 \texttt{split('\#')[0]} 去除 \texttt{\#} 锚点，统一 URL 格式——评测的 MRR 基于 URL 字符串比对，同页不同锚点会被判为不同结果，必须去锚。若不足 20 条则补齐，保证返回列表恒为 20 个 URL。
+
+% ============================================================
+\section{评测与优化迭代}
+\label{sec:eval}
+
+\subsection{评测设置}
+
+课程自动化评测流程为：对每条查询词返回 top-20 URL 列表，由评测服务器比对正确 URL 集合计算 MRR@20——正确网页可能不止一个，取首次出现的正确网页位置，未出现则该项为 0。8 月 28 日上午公布约 20 条验证查询与评测程序供调试，8 月 30 日上午进行约 100 条查询的最终测试。
+
+除官方验证集外，我们还构建了 40 条自定义查询作为压力测试，并利用评测服务器的 debug 模式做两类\textbf{归因实验}：
+
+\begin{itemize}
+  \item \textbf{查询级归因}：把第 $i$ 条查询的返回结果整体替换为必错答案，观察总 MRR 的下降量——下降量即该查询对 MRR 的贡献，从而逐条确认哪些查询仍未命中、答对的是哪一条；
+  \item \textbf{机制级归因}：在服务器同一批查询上分别跑不同版本的检索逻辑（切换索引权重与打分机制），直接比较版本间的 MRR，量化每个机制的贡献或危害。
+\end{itemize}
+
+\noindent 其中机制级归因是 v6 机制取舍的实测依据。
+
+\subsection{版本迭代}
+
+依托验证集的数据驱动迭代共五轮，每轮解决一个明确的失败模式，如表 \ref{tab:versions} 所示。验证集迭代完成后，又经服务器 debug 模式实测修订，推出 v6 作为最终提交版。
+
+\begin{table}[htbp]
+\centering
+\caption{版本迭代与 MRR 变化}
+\label{tab:versions}
+\begin{tabular}{cll}
+\toprule
+版本 & 关键改动 & MRR \\
+\midrule
+v1 & 词级检索 + 年份 / 标题加权 & 0.6333 \\
+v2 & + bigram 索引 + 短语包含加分 & 0.6708 \\
+v3 & + 真 title 提取 + 列表页降权 & 0.7764 \\
+v4 & + 链接文字分离降权（anchor $\times 0.2$） & 0.7938 \\
+v5 & + 查询词覆盖率惩罚 + 年份 / 月日整词拆分 & 1.0000 \\
+v6 & 移除列表页降权与链接文字降权（归因实验） & 1.0000；服务器 0.86 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 表中 v1--v6 的 MRR 均为课程验证集（20 条查询）实测：v6 移除两个机制后验证集仍保持 1.0000，说明这两个机制在验证集上并无贡献；而“服务器 0.86”为 v6 在评测服务器 debug 模式返回的助教答案集查询上的实测值（该查询集更接近最终测试分布，与验证集不可直接比较，因此不合并进同一列）。v6 的修订依据是\textbf{标注原则差异}：两个降权机制隐含“正确答案是正文详情页”的假设，与助教答案集的标注原则不一致。
+
+\subsection{失败案例分析}
+
+\begin{enumerate}
+  \item \textbf{“2014 年 1 月 8 日团体赛”：日期格式}。查询与页面日期格式不一致（“2014年1月8日”vs.\ 分隔符差异），整词日期在分词后对不上。v5 将日期拆成“年份（\texttt{2014}）”与“月日整词（\texttt{0108}）”两条独立通道后彻底解决，并天然兼容多种日期写法。
+  \item \textbf{“毕业典礼”：导航污染}。站内导航文字大量重复“学院 · 新闻 · 毕业典礼”等词，导致纯导航页面分数虚高。v4 链接文字降权与 v5 覆盖率惩罚双重压制后解决。
+\end{enumerate}
+
+\noindent 这两个案例共同说明：验证集上的答案页以正文详情页为主，因此“压制链接文字与列表页”在验证集上有效。但这一结论能否迁移到助教答案集的标注原则，需要服务器实测检验——v6 正是据此对两个机制做了取舍（见表 \ref{tab:versions}）。
+
+\subsection{参数敏感性实验：覆盖率指数}
+
+覆盖率惩罚的指数 $COVERAGE\_EXP$ 是 v5 唯一的新增超参，在验证集（20 题，查询词与页面用词一致）与自构模糊查询（改写式表达，存在词汇鸿沟）上行为相反，表 \ref{tab:coverage} 给出代表性取值的对比。
+
+\begin{table}[htbp]
+\centering
+\caption{$COVERAGE\_EXP$ 敏感性（代表性取值）}
+\label{tab:coverage}
+\begin{tabular}{clll}
+\toprule
+取值 & 验证集 MRR & 模糊自测 & 说明 \\
+\midrule
+0（不惩罚） & $\approx 0.79$ & 略高 & 等价 v4 水平，列表页仍能挤入前排 \\
+0.5 & — & — & 介于两者之间，未系统记录 \\
+1.0 & \textbf{1.0000} & 0.494 & 验证集 / 模糊集综合最优，\textbf{采纳} \\
+2.0 & 1.0000 & 明显下降 & 对改写式查询过狠，放大词汇鸿沟 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{压力测试与词汇鸿沟}
+
+40 条自定义查询按清晰度分为两类：\textbf{清晰查询}（答案页直接包含查询词，20 条）MRR 0.975；\textbf{模糊 / 改写式查询}（如“机器人进化”“九边形战士”这类与页面用词不一致的表达，20 条）MRR 0.494。差距表明系统的主要瓶颈是\textbf{词汇鸿沟}：覆盖率惩罚在压制噪声页的同时，也对改写式查询过于严厉。这是后续改进的方向（见第 \ref{sec:future} 节）。
+
+% ============================================================
+\section{实验结果}
+\label{sec:results}
+
+\begin{itemize}
+  \item \textbf{课程验证集}：20 题全部排第一，\textbf{MRR = 1.0000}（v5 与最终版 v6 均为）。迭代过程中曾出现个别题目排第二甚至零分，全部被第 \ref{sec:eval} 节的失败分析定位并修复。
+  \item \textbf{服务器助教答案集}：最终提交版 v6 实测 \textbf{MRR = 0.86}（debug 模式）。
+  \item \textbf{性能}：首次查询约 2.5 秒（含加载索引），加载后稳定查询约 0.3 秒，远低于评测超时要求。
+  \item \textbf{正确性抽查}：对 11 条随机查询人工核验结果页面，标题与内容与查询语义一致，未发现错误相关结果。
+\end{itemize}
+
+% ============================================================
+\section{选做：基于 Agent 式检索增强生成（RAG）的智能问答系统}
+\label{sec:rag}
+
+\subsection{任务与挑战}
+
+选做部分要求对 10 个事实类查询（计数、实体、日期）返回一个字符串答案，由大模型裁判按 0 / 0.5 / 1 分评判，单问限时 60 秒。这类查询有三个共同特点：(1) 答案页在自建语料库内，无法靠模型常识直接回答；(2) 需要\textbf{跨文档分析 / 链式推理}——例如“夏令营场地”需要对比三个年份的人数再套用场地规则，“教师课程”需要先找到报道里的教师名单、再去其个人主页查课程；(3) 限时严格，检索与推理的总时间预算紧张。
+
+\subsection{系统架构}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=1.8cm]
+  \node[flowbox] (q) {查询（字符串）};
+  \node[flowbox, right=1.8cm of q] (search) {自建搜索引擎\\（倒排索引）};
+  \node[flowbox, right=1.8cm of search] (agent) {Agent 循环\\DeepSeek\\function calling};
+  \node[flowbox, right=1.8cm of agent] (ans) {答案字符串};
+  \draw[flowarrow] (q) -- (search);
+  \draw[flowarrow] (search) -- node[above,font=\tiny]{\texttt{search\_website}} (agent);
+  \draw[flowarrow] (agent) -- node[below,font=\tiny]{自主多轮检索} (search);
+  \draw[flowarrow] (agent) -- (ans);
+\end{tikzpicture}
+\caption{Agent 式 RAG 系统架构}
+\label{fig:rag}
+\end{figure}
+
+\noindent 系统分三层：\textbf{检索层}复用自建搜索引擎；\textbf{推理层}是 DeepSeek-v4-flash 驱动的 Agent 循环（OpenAI 兼容接口）；\textbf{生成层}受提示词约束输出单行答案。
+
+\subsection{核心实现}
+
+\subsubsection{检索层：复用自建引擎 + 实体词直排 + 三级回退}
+
+检索层复用第 \ref{sec:search} 节的多通道打分（词 + bigram + 日期整词三路索引、短语加分），并针对 RAG 场景增加两项优化：
+
+\begin{itemize}
+  \item \textbf{实体词直排插入}：用 jieba 词性判定 + 文档频率筛出人名 / 专名词（$4 \le df \le 100$），将其标题命中（或 tf 最高）的前 3 个页面直接插到结果列表最前面。该优化解决一个典型的 \textbf{TF 陷阱}：教师主页正文中教师姓名出现次数少（tf 低），姓名词在新闻页、视频页、导航栏中反而密集出现，纯 TF-IDF 排序会把真正的教师主页压到后面。
+  \item \textbf{三级回退检索}：严格评分（带覆盖率惩罚）→ 宽松 OR 匹配（去掉惩罚与降权）→ 兜底补足（按查询 bigram 与标题重叠度补齐），保证任何查询都返回足量材料——RAG 场景下“搜不到”比“搜不准”更致命，避免模型因材料为空而直接放弃作答。
+\end{itemize}
+
+实体词直排让“许洪腾 → 教师系统主页”这类映射稳定进入检索材料。
+
+\subsubsection{Agent 式检索（本部分核心特色）}
+
+不采用“程序检索一次 → 把结果喂给模型”的固定流程，而是把 \texttt{search\_website} 作为 function calling 工具交给模型，由模型自主决定：
+
+\begin{itemize}
+  \item \textbf{搜什么}：模型自己生成检索关键词，第一轮信息不足时自行换更精准的关键词（“夏令营” $\rightarrow$ “2019年夏令营 人数”）；
+  \item \textbf{搜几轮}：\texttt{max\_rounds = 5} 轮循环，模型在每轮决定继续搜索还是直接作答；
+  \item \textbf{在哪搜}：语料库包含多个网站（\texttt{ai.ruc.edu.cn} 学院站、\texttt{gsai.ruc.edu.cn} 教师主页站、\texttt{info.ruc.edu.cn} 信息学院站等），工具参数 \texttt{site} 允许模型把搜索限定在某个网站内（如 \texttt{"site": "gsai.ruc.edu.cn"}），这是多网站语料库的正确打开方式——回答“教师课程”类问题时不至于被学院新闻页淹没。
+\end{itemize}
+
+\subsubsection{系统化提示词设计}
+\label{sec:ragprompt}
+
+系统提示词不是平铺的规则列表，而是按“工作方法 / 作答 / 输出 / 禁止”四块组织的结构化指令：
+
+\begin{itemize}
+  \item \textbf{工作方法}（流程引导）：解析问题标出实体与题型 $\rightarrow$ 第一轮精准检索 $\rightarrow$ 评估材料、针对缺口换词补搜 $\rightarrow$ 多实体逐个搜再汇总 $\rightarrow$ 跨页面链式追查（先搜报道确定人名，再用 \texttt{site} 限定到教师主页站）。这一节把“先想再搜、缺什么补什么”的 Agent 行为固化成显式流程，避免模型搜一轮就急着作答；
+  \item \textbf{作答}（题型规则）：事实类给具体数字 / 全名 / 日期并原样引用；比较类必须覆盖足够候选、两两比较后给明确结论；列举类列出可确认部分即可；需推断时基于材料事实并标注“据材料推断”；
+  \item \textbf{禁止}（负面清单）：不编造材料外内容、不臆断材料中没有的结论、不用“材料未明确记载”这类无信息量的话敷衍、不把“搜索结果不理想”当作“材料不存在”；
+  \item \textbf{示例}：附一段简短的检索—回答轨迹示范（“参访了哪几家公司”应先搜主关键词、再补搜其余实体、按页面记载顺序作答）。
+\end{itemize}
+
+\subsubsection{强制验证轮：程序层防“抢答”}
+
+调试中发现一个典型错误模式：模型只看工具结果的第一条就下结论。例如验证集第 3 题（参访站次），语料中快手有第 7 站与第 14 站两条记录、腾讯有第 15 站与第 16 站两条记录，检索排序把旧记录排在最前，模型两次都取了旧编号（7 / 15），而正确答案是编号最大的记录（14 / 16）。
+
+仅靠提示词约束不稳定，因此增加\textbf{程序层强制验证轮}：若模型在第一轮（尚未调用任何工具）就直接给出答案，系统不立即接受，而是把该答案追加回对话并要求“先调用 \texttt{search\_website} 验证依据，再给出最终答案”。这一机制对所有查询通用——简单题多花一次约 1--3 秒的调用，却保证了任何“抢答”都必须先过一遍材料；配合提示词中“同一主体多条记录取编号最大”的内嵌例子（“参访 快手”返回第 7 站与第 14 站必须取第 14 站），该题修复后连跑 3 次全部正确。
+
+\subsubsection{限时安全设计}
+
+评测限时 60 秒，Agent 循环按“轮数上限（5 轮）+ 总时钟兜底（50 秒内未完成则停手）”双保险控制：每轮模型调用的超时动态设为 $\min(40, remaining - 5)$；时钟耗尽时返回已得到的最终答案，否则返回“材料不足”，绝不超时失分。
+
+\subsubsection{答案生成与格式}
+
+系统提示词要求模型“找到答案后只输出一行 \texttt{答案：XXX}”，程序侧用 \texttt{extract\_answer} 取最后一个“答案：”之后的内容，保证提交给裁判的是干净字符串；温度设为 0 以消除随机性。
+
+\subsection{实验结果}
+
+\begin{table}[htbp]
+\centering
+\caption{验证集 5 题结果（评测服务器 debug 模式，总分 1.0）}
+\label{tab:ragval}
+\begin{tabular}{c>{\raggedright\arraybackslash}p{6.4cm}ll}
+\toprule
+题号 & 题目要点 & 考查类型 & 裁判分 \\
+\midrule
+1 & 2019--2021 年夏令营按人数选教室 & 计数对比 + 规则推断 & 1 分 \\
+2 & 许洪腾老师连续三个春季学期开设的课程 & 人名追查 + 栏目检索 & 1 分 \\
+3 & 腾讯 / 华为 / 快手参访站次顺序 & 多实体排序 + 取最新记录 & 1 分 \\
+4 & 科技新星计划入选教师的本科生课程 & 新闻 $\rightarrow$ 人名 $\rightarrow$ 主页链式追查 & 1 分 \\
+5 & 两位教师主页共有的夏季学期课程 & 双主页求交 & 1 分 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent 5 题答案经评测服务器 debug 模式提交，由大模型裁判逐题评定均为 1 分，\textbf{总分 1.0}，平均耗时 5.6 秒（单题 1.7--34.6 秒），远低于 60 秒限时。正式评测（10 题）得分率为 \textbf{0.9}。另外自构 5 题（覆盖计数、实体、排序、课程区分等题型，答案均从语料内容人工确认）也全部正确。单题调用成本约 0.05 元（上下文上限 3 万字符，约 1.5 万 token），验证集 + 自测共 10 题成本不足 1 元。
+
+RAG 侧的迭代同样是数据驱动的：第 3 题曾因“同一主体多条参访记录取错编号”被判 0 分，定位到是模型只看第一条检索结果的“抢答”行为，通过提示词内嵌例子 + 程序层强制验证轮修复（见第 \ref{sec:ragprompt} 节），修复后重测该题连续 3 次全部正确。
+
+\subsection{WebUI 集成（已完成，加分项）}
+
+已基于 Flask + waitress 完成 WebUI 并常驻运行（项目 \texttt{webui/} 目录），即满足打分细则中“Web UI 界面同步支持正常检索功能与大模型总结功能”的额外加分条件：
+
+\begin{itemize}
+  \item \textbf{双模式}：普通检索（v6 引擎）与 RAG 问答一键切换；仿百度风格，top-20 结果，标题 / 摘要关键词多色高亮；
+  \item \textbf{RAG 问答模式}：右侧边栏唤起，先检索 top-8 再让模型总结，返回答案 + 相关网页列表；
+  \item \textbf{工程化}：Flask + waitress 生产级 WSGI 常驻服务，进程崩溃自动重启；\texttt{start.bat} 一键启动，启动即打印本机与局域网访问地址，同一网络下的手机 / 电脑均可打开，便于现场演示。
+\end{itemize}
+
+% ============================================================
+\section{功能特色总结}
+\label{sec:features}
+
+对照打分细则“突出核心实现与功能特色”，本项目最值得强调的五项特色：
+
+\begin{enumerate}
+  \item \textbf{页面三部分结构化提取}：每个页面拆分为 title / body / anchor 三部分独立存储与加权，这一数据基础使字段级加权、链接文字降权/恢复、覆盖率惩罚等全部机制成为可能，也是 v6 归因实验能精确回溯到“链接文字”这一维度的前提；
+  \item \textbf{服务器 debug 模式归因实验（数据驱动迭代的方法论核心）}：查询级归因（把某条查询的答案换成必错答案、观察总 MRR 下降量，逐条确认命中情况）与机制级归因（同一批查询上对比不同版本、量化每个机制的贡献）并用，为 v6 的机制取舍提供实测依据（见第 \ref{sec:eval} 节）；
+  \item \textbf{查询词覆盖率惩罚}：乘性 $cov^{1.0}$ 惩罚，一个机制同时滤除列表页、通知页、部分命中的导航页，对多词查询效果显著；
+  \item \textbf{日期多格式兼容}：年份（$\times 3$）与月日整词（\texttt{0108}，$\times 3$）双通道，索引侧与查询侧统一收敛，兼容 \texttt{2014-01-08}、\texttt{2014/1/8}、“2014 年 1 月 8 日”全部写法；
+  \item \textbf{考虑上下文：字符 bigram 索引}：与分词完全无关的独立通道（bigram 词表 611{,}797）——词级索引管“词义”、bigram 管“字面粘连”；查询与文档共享的 bigram 越多、字面贴合度越高、相关性越可信，专门用于提高排序准确率，把字面贴合的答案页稳定顶到前排（见第 \ref{sec:bigram} 节）。
+\end{enumerate}
+
+\noindent （工程健壮性与 Agent 式 RAG 的细节分别见第 \ref{sec:crawler}、第 \ref{sec:rag} 章。）
+
+% ============================================================
+\section{总结与展望}
+\label{sec:future}
+
+本文报告了从爬虫、建索引、多通道检索到 Agent 式 RAG 的完整搜索引擎实现。关键词检索部分在课程验证集上达到 MRR 1.0000，并经服务器 debug 模式机制归因实验修订为最终提交版 v6（验证集仍 1.0000、服务器 助教 答案集实测 0.86）；RAG 部分验证集 5/5、正式评测得分率 0.9，已集成进 WebUI。两部分均以数据驱动的方式迭代优化，每一处权重与机制都有对应的失败案例或归因实验支撑——包括一次完整的“验证集有效机制 → 服务器实测修正 → 机制取舍”闭环。整体成果：\textbf{验证集 MRR 1.0000 · 服务器实测 0.86 · RAG 得分率 0.9 · WebUI 双模式}。
+
+\textbf{已知局限}：(1) 改写式查询的词汇鸿沟——覆盖率惩罚对与页面用词不一致的查询过于严厉，模糊自测 MRR 仅 0.494；(2) 语料快照的时效性——爬取后被删除或更新的页面仍残留在索引中。
+
+\textbf{展望}：(1) 同义词扩展与查询改写，缓解词汇鸿沟；(2) 以 BM25 替代 TF-IDF，提升词频饱和与文档长度归一效果；(3) 伪相关反馈（PRF）进行查询扩展；(4) RAG 侧引入向量检索与重排，提升材料召回质量。
+
+\end{document}

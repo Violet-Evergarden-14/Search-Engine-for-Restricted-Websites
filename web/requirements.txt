@@ -1,0 +1,4 @@
+flask>=3.0
+waitress>=3.0
+jieba>=0.42
+openai>=1.0

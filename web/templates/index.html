@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>人大智搜 — 普通搜索 / RAG 问答</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=4">
+</head>
+<body>
+
+  <!-- 结果页顶栏：logo + 搜索框（搜索后显示） -->
+  <header id="topbar" class="topbar hidden">
+    <a class="logo" href="/">人大<b>智</b>搜</a>
+    <form class="search-form top-form" autocomplete="off">
+      <div class="input-row">
+        <input type="text" name="q" class="q-input" placeholder="输入查询词，如：2014年1月8日团体赛">
+        <button type="submit" class="search-btn">搜索</button>
+      </div>
+    </form>
+  </header>
+
+  <main class="page">
+    <!-- 首页：居中大 logo + 搜索框 -->
+    <section id="hero" class="hero">
+      <div class="hero-logo">人大<b>智</b>搜</div>
+      <p class="hero-sub">高瓴人工智能学院 · 信息检索课程搜索引擎</p>
+      <form class="search-form hero-form" autocomplete="off">
+        <div class="input-row hero-input-row">
+          <input type="text" name="q" class="q-input hero-input" placeholder="输入查询词，如：2014年1月8日团体赛">
+          <button type="submit" class="search-btn hero-btn">搜索</button>
+        </div>
+        <p class="hero-tips">返回前 20 条相关网页（关键词多色高亮）　·　点右侧「RAG 问答」边栏，让大模型结合检索结果给出答案</p>
+      </form>
+    </section>
+
+    <!-- 搜索结果区 -->
+    <section id="results" class="results hidden"></section>
+  </main>
+
+  <!-- RAG 问答边栏（可收起/唤起） -->
+  <button id="rag-toggle" class="rag-toggle" title="唤起 RAG 问答" aria-label="打开RAG问答边栏">RAG<br>问答</button>
+  <aside id="rag-panel" class="rag-panel" aria-hidden="true">
+    <div class="rag-panel-header">
+      <span class="rag-panel-title">RAG 问答</span>
+      <button id="rag-close" class="rag-close" title="收起边栏" aria-label="收起边栏">×</button>
+    </div>
+    <form id="rag-form" class="rag-form" autocomplete="off">
+      <textarea name="q" class="rag-input" rows="3"
+        placeholder="输入问题，如：2019-2021年高瓴优秀大学生夏令营分别应使用哪类教室？"></textarea>
+      <button type="submit" class="rag-btn">提问</button>
+    </form>
+    <div id="rag-result" class="rag-result"></div>
+  </aside>
+
+  <footer class="footer hidden">
+    <div>人大智搜 · 基于自建倒排索引 + DeepSeek RAG</div>
+    <div id="access-info" class="access-info"></div>
+  </footer>
+
+  <script src="{{ url_for('static', filename='app.js') }}?v=4"></script>
+</body>
+</html>
